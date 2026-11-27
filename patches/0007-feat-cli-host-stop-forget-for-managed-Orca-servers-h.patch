@@ -1,0 +1,242 @@
+From ada0d189fad491c6e3f98831b59dfedc9e43f998 Mon Sep 17 00:00:00 2001
+From: youyouhe <6175872+youyouhe@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 02:25:14 +0800
+Subject: [PATCH] feat(cli): `host stop/forget` for managed Orca servers
+ (headless-capable forget)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Settings' Stop…/Forget… were UI-only. The managedServer.* RPC exists but headless
+`serve` publishes no managed-server actions, so `managedServer.forget` answers
+`managed_server_unavailable` there and a dead host record could not be cleared
+without the desktop app.
+
+Adds `managementServer.forgetLocal`: the forget half only — drop the local
+registration and its runtime-owned SSH target, do not contact the host, and report
+the same `unverifiable` verdict the desktop Forget does. Stop stays desktop-only
+until the actions registry is published headless (needs a live server to prove it).
+
+CLI: `orca host stop|forget --environment <selector>` (same selector
+`orca environment list` prints).
+---
+ src/cli/dispatch/remote-selection-scope.ts    |  3 ++
+ src/cli/hosts/environment.ts                  | 37 ++++++++++++++
+ src/cli/hosts/host-handler-groups.ts          |  2 +
+ src/cli/specs/environment.ts                  | 25 +++++++++
+ .../rpc/methods/managed-servers-local.ts      | 51 +++++++++++++++++++
+ .../rpc/methods/rpc-method-registry.ts        |  2 +
+ .../rpc-params-catalog.generated.ts           |  1 +
+ 7 files changed, 121 insertions(+)
+ create mode 100644 src/main/runtime/rpc/methods/managed-servers-local.ts
+
+diff --git a/src/cli/dispatch/remote-selection-scope.ts b/src/cli/dispatch/remote-selection-scope.ts
+index 2c5ba5463d4..a44b4e7242e 100644
+--- a/src/cli/dispatch/remote-selection-scope.ts
++++ b/src/cli/dispatch/remote-selection-scope.ts
+@@ -11,6 +11,9 @@ export function ignoresRemoteSelection(commandPath: readonly string[]): boolean
+     commandPath.join(' ') === 'host add' ||
+     // Removes ids that `host list` printed from this runtime; an ambient selection must not retarget it.
+     commandPath.join(' ') === 'host rm' ||
++    // Managed-server lifecycle is this runtime's own state; an ambient selection must not retarget it.
++    commandPath.join(' ') === 'host stop' ||
++    commandPath.join(' ') === 'host forget' ||
+     commandPath[0] === 'serve' ||
+     // `agent hooks` configures this machine; launch and the ID commands act on the selected host.
+     (commandPath[0] === 'agent' && commandPath[1] === 'hooks') ||
+diff --git a/src/cli/hosts/environment.ts b/src/cli/hosts/environment.ts
+index c9a7157bb02..8d21d6da59e 100644
+--- a/src/cli/hosts/environment.ts
++++ b/src/cli/hosts/environment.ts
+@@ -145,6 +145,27 @@ export const ENVIRONMENT_HANDLERS: Record<string, CommandHandler> = {
+     )
+   },
+ 
++  // Managed-server lifecycle: Settings' Stop…/Forget… without the desktop UI.
++  'host stop': async ({ client, flags, json }) => {
++    const selector = requireManagementSelector(flags, '`orca host stop`')
++    const response = await client.call('managedServer.stop', { selector })
++    printResult(
++      { ...response, result: { selector, outcome: response.result } },
++      json,
++      () => `Stopped the Orca server on ${selector}.`
++    )
++  },
++  'host forget': async ({ client, flags, json }) => {
++    const selector = requireManagementSelector(flags, '`orca host forget`')
++    // forgetLocal works headless; the desktop-only managedServer.forget refuses there.
++    const response = await client.call('managedServer.forgetLocal', { selector })
++    printResult(
++      { ...response, result: { selector, outcome: response.result } },
++      json,
++      () => `Forgot the Orca server registration ${selector} (host not contacted).`
++    )
++  },
++
+   'host rm': async ({ client, flags, json }) => {
+     rejectLocalPairingStoreRetargeting(
+       flags,
+@@ -236,6 +257,22 @@ function rejectLocalPairingStoreRetargeting(
+   })
+ }
+ 
++/** Managed-server lifecycle takes the server selector env-list prints, not `--host ssh:<id>`. */
++function requireManagementSelector(
++  flags: Map<string, string | boolean>,
++  what: string
++): string {
++  const selector = flags.get('environment')
++  if (typeof selector === 'string' && selector.trim().length > 0) {
++    return selector.trim()
++  }
++  throw new RuntimeClientError(
++    'invalid_argument',
++    `${what} needs --environment <server>: the selector \`orca environment list\` prints.`,
++    { nextSteps: ['Run `orca environment list` and pass its id or name.'] }
++  )
++}
++
+ function requireSshHostFlag(flags: Map<string, string | boolean>): string {
+   const host = parseHostFlag(flags)
+   if (host?.kind === 'ssh') {
+diff --git a/src/cli/hosts/host-handler-groups.ts b/src/cli/hosts/host-handler-groups.ts
+index 8102f656bd9..0d399376e19 100644
+--- a/src/cli/hosts/host-handler-groups.ts
++++ b/src/cli/hosts/host-handler-groups.ts
+@@ -10,6 +10,8 @@ export const HOST_HANDLER_GROUPS: readonly HandlerGroup[] = [
+       'host name',
+       'host list',
+       'host rm',
++      'host stop',
++      'host forget',
+       'host test',
+       'environment add',
+       'environment list',
+diff --git a/src/cli/specs/environment.ts b/src/cli/specs/environment.ts
+index b665dcbc4ec..4fabdd640eb 100644
+--- a/src/cli/specs/environment.ts
++++ b/src/cli/specs/environment.ts
+@@ -74,6 +74,31 @@ export const ENVIRONMENT_COMMAND_SPECS: CommandSpec[] = [
+     ],
+     examples: ['orca host test --host ssh:ssh-1783599077486-fyasux']
+   },
++  {
++    path: ['host', 'stop'],
++    destructive: true,
++    summary: 'Stop the Orca server on an SSH host (same as Stop… in Settings)',
++    usage: 'orca host stop --environment <server> [--json]',
++    allowedFlags: [...LOCAL_COMMAND_FLAGS, 'environment'],
++    notes: [
++      'Stops the managed orcad server on that host, proving the exit before the host record is released.',
++      'Takes the server selector `orca environment list` prints (id or name), not `ssh:<id>`.',
++      'Use `host forget` instead when the host is already gone.'
++    ],
++    examples: ['orca host stop --environment build-box']
++  },
++  {
++    path: ['host', 'forget'],
++    destructive: true,
++    summary: 'Forget a managed server whose host is gone (same as Forget… in Settings)',
++    usage: 'orca host forget --environment <server> [--json]',
++    allowedFlags: [...LOCAL_COMMAND_FLAGS, 'environment'],
++    notes: [
++      'Does not contact the host: it drops the local registration and reports the outcome as unverifiable.',
++      'Use `host stop` when the host still answers; forgetting cannot prove the server stopped.'
++    ],
++    examples: ['orca host forget --environment build-box']
++  },
+   {
+     path: ['host', 'rm'],
+     destructive: true,
+diff --git a/src/main/runtime/rpc/methods/managed-servers-local.ts b/src/main/runtime/rpc/methods/managed-servers-local.ts
+new file mode 100644
+index 00000000000..72ed117c925
+--- /dev/null
++++ b/src/main/runtime/rpc/methods/managed-servers-local.ts
+@@ -0,0 +1,51 @@
++import { app } from 'electron'
++import { defineMethod, InvalidArgumentError } from '../core'
++import { ManagedServerSelector } from '../../../../shared/rpc-contract/host-management/managed-server-params'
++import { resolveEnvironment } from '../../../../shared/remote-runtime/host-store/runtime-environment-store-operations'
++import { removeManagedOrcadEnvironment } from '../../../../shared/remote-runtime/host-store/runtime-environment-managed-orcad-store'
++import { getOrcadSshDeployment } from '../../../../shared/remote-runtime/host-catalog/runtime-environments'
++import { getSshTargetRegistryStore } from '../../../ssh/targets/ssh-target-registry'
++
++/**
++ * LOCAL FORK (railans): headless `serve` publishes no managed-server actions
++ * (`getManagedServerActions()` is null), so `managedServer.forget` answers
++ * `managed_server_unavailable` there and a dead host record cannot be cleared without the
++ * desktop UI. This method performs the *forget* half only: drop the local registration and
++ * its runtime-owned SSH target, without contacting the host and without claiming the remote
++ * server stopped (same "unverifiable" verdict the desktop Forget reports).
++ * It deliberately does not implement Stop — stopping needs the live server.
++ */
++export const MANAGED_SERVER_LOCAL_METHODS = [
++  defineMethod({
++    name: 'managedServer.forgetLocal',
++    permission: 'host-admin',
++    params: ManagedServerSelector,
++    handler: async (params) => {
++      const userDataPath = app.getPath('userData')
++      let environment
++      try {
++        environment = resolveEnvironment(userDataPath, params.selector)
++      } catch {
++        throw new InvalidArgumentError(
++          `No Orca server matched "${params.selector}". Run \`orca environment list\` for selectors.`
++        )
++      }
++      const deployment = getOrcadSshDeployment(environment)
++      if (!deployment) {
++        throw new InvalidArgumentError(
++          `${environment.name ?? params.selector} is not a managed Orca server; nothing to forget.`
++        )
++      }
++      await removeManagedOrcadEnvironment(userDataPath, environment.id)
++      getSshTargetRegistryStore()?.removeTarget(deployment.sshTargetId)
++      return {
++        result: {
++          outcome: 'forgotten',
++          verdict: 'unverifiable',
++          environmentId: environment.id,
++          sshTargetId: deployment.sshTargetId
++        }
++      }
++    }
++  })
++]
+diff --git a/src/main/runtime/rpc/methods/rpc-method-registry.ts b/src/main/runtime/rpc/methods/rpc-method-registry.ts
+index fd9a1d9f244..5326fdb3302 100644
+--- a/src/main/runtime/rpc/methods/rpc-method-registry.ts
++++ b/src/main/runtime/rpc/methods/rpc-method-registry.ts
+@@ -54,6 +54,7 @@ import { LINEAR_AGENT_ACCESS_METHODS } from './integrations/linear/linear-agent-
+ import { JIRA_METHODS } from './integrations/jira/jira'
+ import { SSH_METHODS } from './ssh/ssh'
+ import { MANAGED_SERVER_METHODS } from './host-management/managed-server'
++import { MANAGED_SERVER_LOCAL_METHODS } from './managed-servers-local'
+ import { RECIPE_VM_WAKE_METHODS } from './host-management/recipe-vm-wake'
+ import { ENVIRONMENT_DOCTOR_METHODS } from './host-management/environment-doctor'
+ import { SPEECH_METHODS } from './speech/speech'
+@@ -246,6 +247,7 @@ const SERVICE_RPC_METHODS = [
+   ...JIRA_METHODS,
+   ...SSH_METHODS,
+   ...MANAGED_SERVER_METHODS,
++  ...MANAGED_SERVER_LOCAL_METHODS,
+   ...RECIPE_VM_WAKE_METHODS,
+   ...ENVIRONMENT_DOCTOR_METHODS,
+   ...SPEECH_METHODS,
+diff --git a/src/shared/rpc-contract/rpc-params-catalog.generated.ts b/src/shared/rpc-contract/rpc-params-catalog.generated.ts
+index a5d35390cce..a755b2a361f 100644
+--- a/src/shared/rpc-contract/rpc-params-catalog.generated.ts
++++ b/src/shared/rpc-contract/rpc-params-catalog.generated.ts
+@@ -1931,6 +1931,7 @@ export const RPC_PARAMS_BY_METHOD = {
+   'managedRuntime.subscribe': ManagedRuntimeAgentParams,
+   'managedServer.cancelStop': ManagedServerSelector,
+   'managedServer.forget': ManagedServerSelector,
++  'managedServer.forgetLocal': ManagedServerSelector,
+   'managedServer.recover': ManagedServerRecover,
+   'managedServer.rollback': ManagedServerSelector,
+   'managedServer.status': ManagedServerSelector,
+-- 
+2.34.1
+

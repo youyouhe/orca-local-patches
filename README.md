@@ -21,6 +21,7 @@ git am /path/to/patches/*.patch
 | 0004 | web 端 robots.txt + sitemap.xml | 部署定制 |
 | 0005 | `host add` 帮助文本 | 配套 0002 |
 | 0006 | 恢复 `host test`(连接宿主/触发 orcad 部署) | 上游删除了该命令 |
+| 0007 | `host stop` / `host forget` CLI（含 headless 可用的 `managedServer.forgetLocal`） | Stop…/Forget… 只有 UI；`managedServer.*` 在 headless serve 不发布 actions |
 
 ## Why
 
