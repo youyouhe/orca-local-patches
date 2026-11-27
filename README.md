@@ -22,6 +22,7 @@ git am /path/to/patches/*.patch
 | 0005 | `host add` 帮助文本 | 配套 0002 |
 | 0006 | 恢复 `host test`(连接宿主/触发 orcad 部署) | 上游删除了该命令 |
 | 0007 | `host stop` / `host forget` CLI（含 headless 可用的 `managedServer.forgetLocal`） | Stop…/Forget… 只有 UI；`managedServer.*` 在 headless serve 不发布 actions |
+| 0008 | forget 只删 runtime-owned 宿主；用户自建（仅 fenced）只释放 claim | 与桌面 forget 语义对齐（CodeRabbit 复审发现） |
 
 ## Why
 

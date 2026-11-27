@@ -1,7 +1,7 @@
 From ada0d189fad491c6e3f98831b59dfedc9e43f998 Mon Sep 17 00:00:00 2001
 From: youyouhe <6175872+youyouhe@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 02:25:14 +0800
-Subject: [PATCH] feat(cli): `host stop/forget` for managed Orca servers
+Subject: [PATCH 7/8] feat(cli): `host stop/forget` for managed Orca servers
  (headless-capable forget)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
