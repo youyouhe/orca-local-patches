@@ -1,0 +1,611 @@
+From 55f7f17a5192aed2bc20cd60b97fb5cb16b52568 Mon Sep 17 00:00:00 2001
+From: youyouhe <6175872+youyouhe@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 00:32:43 +0800
+Subject: [PATCH 2/6] feat(cli): add `orca host add` to register SSH hosts
+
+Register a target through ssh.addTarget into this runtime's own host
+store, mirroring the add dialog: the label defaults to user@host, the port
+to 22, --key is stored as a path reference and --jump as ProxyJump. An
+ambient --environment/--pairing-code is refused rather than silently
+retargeting another machine, an older runtime's method_not_found becomes
+an update hint, and the result warns about a sibling target on the same
+endpoint and reports any re-adopted workspaces.
+---
+ src/cli/dispatch/remote-selection-scope.ts |   2 +
+ src/cli/hosts/environment.test.ts          | 247 +++++++++++++++++++++
+ src/cli/hosts/environment.ts               |  15 +-
+ src/cli/hosts/host-add.ts                  | 130 +++++++++++
+ src/cli/hosts/host-handler-groups.ts       |   1 +
+ src/cli/hosts/local-success-envelope.ts    |  13 ++
+ src/cli/specs/environment.test.ts          |  63 ++++++
+ src/cli/specs/environment.ts               |  31 +++
+ 8 files changed, 490 insertions(+), 12 deletions(-)
+ create mode 100644 src/cli/hosts/environment.test.ts
+ create mode 100644 src/cli/hosts/host-add.ts
+ create mode 100644 src/cli/hosts/local-success-envelope.ts
+ create mode 100644 src/cli/specs/environment.test.ts
+
+diff --git a/src/cli/dispatch/remote-selection-scope.ts b/src/cli/dispatch/remote-selection-scope.ts
+index 36f43e6f22d..2c5ba5463d4 100644
+--- a/src/cli/dispatch/remote-selection-scope.ts
++++ b/src/cli/dispatch/remote-selection-scope.ts
+@@ -7,6 +7,8 @@ export function ignoresRemoteSelection(commandPath: readonly string[]): boolean
+     commandPath[0] === 'environment' ||
+     // Paired servers come from the local store; routing SSH lookup would mix two machines in one list.
+     commandPath.join(' ') === 'host list' ||
++    // Registration writes this runtime's SSH host store; an ambient selection must not retarget it.
++    commandPath.join(' ') === 'host add' ||
+     // Removes ids that `host list` printed from this runtime; an ambient selection must not retarget it.
+     commandPath.join(' ') === 'host rm' ||
+     commandPath[0] === 'serve' ||
+diff --git a/src/cli/hosts/environment.test.ts b/src/cli/hosts/environment.test.ts
+new file mode 100644
+index 00000000000..e1c6637faaf
+--- /dev/null
++++ b/src/cli/hosts/environment.test.ts
+@@ -0,0 +1,247 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import type { HandlerContext } from '../dispatch/dispatch'
++import { RuntimeClientError, RuntimeRpcFailureError } from '../runtime/connection/types'
++import { ENVIRONMENT_HANDLERS } from './environment'
++
++const printResultMock = vi.hoisted(() => vi.fn())
++const listEnvironmentsMock = vi.hoisted(() => vi.fn(async () => []))
++
++vi.mock('../output/command-result-output', () => ({ printResult: printResultMock }))
++vi.mock('../../shared/remote-runtime/host-store/runtime-environment-store', () => ({
++  listEnvironments: listEnvironmentsMock
++}))
++vi.mock('../runtime/profile/metadata', () => ({
++  getDefaultUserDataPath: () => '/tmp/orca-user-data'
++}))
++
++function fakeClient(call: (method: string, params?: unknown) => Promise<unknown>) {
++  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: handlers only use call.
++  return { call } as unknown as HandlerContext['client']
++}
++
++function handlerContext(
++  flags: [string, string | boolean][],
++  client: HandlerContext['client'],
++  json = true
++): HandlerContext {
++  return { flags: new Map(flags), client, cwd: '/tmp/repo', json }
++}
++
++function ok(result: unknown) {
++  return { id: 'req', ok: true, result, _meta: { runtimeId: 'local' } }
++}
++
++function methodNotFound(method: string): RuntimeRpcFailureError {
++  return new RuntimeRpcFailureError({
++    id: 'req_old',
++    ok: false,
++    error: { code: 'method_not_found', message: `Unknown method: ${method}` },
++    _meta: { runtimeId: 'runtime-1' }
++  })
++}
++
++beforeEach(() => {
++  vi.clearAllMocks()
++})
++
++describe('orca host add handler', () => {
++  it('maps every flag onto ssh.addTarget and prints the registered id', async () => {
++    const call = vi.fn(async (method: string) => {
++      if (method === 'ssh.addTarget') {
++        return ok({
++          target: {
++            id: 'ssh-new',
++            label: 'railans-box-1',
++            host: 'box.example.org',
++            port: 2222,
++            username: 'dev'
++          },
++          repoReadoptions: []
++        })
++      }
++      if (method === 'ssh.listEditableTargets') {
++        return ok({ targets: [] })
++      }
++      throw new Error(`unexpected call ${method}`)
++    })
++
++    await ENVIRONMENT_HANDLERS['host add'](
++      handlerContext(
++        [
++          ['host', 'box.example.org'],
++          ['port', '2222'],
++          ['user', 'dev'],
++          ['key', '~/.ssh/id_ed25519'],
++          ['name', 'railans-box-1'],
++          ['allow-remote-cli-control', true]
++        ],
++        fakeClient(call)
++      )
++    )
++
++    expect(call).toHaveBeenCalledWith('ssh.addTarget', {
++      target: {
++        label: 'railans-box-1',
++        host: 'box.example.org',
++        port: 2222,
++        username: 'dev',
++        identityFile: '~/.ssh/id_ed25519',
++        allowRemoteCliControl: true
++      }
++    })
++    const printed = printResultMock.mock.calls.at(-1)?.[0]
++    expect(printed).toMatchObject({
++      ok: true,
++      result: { target: { id: 'ssh-new' }, repoReadoptions: [] },
++      _meta: { runtimeId: 'local' }
++    })
++  })
++
++  it('defaults the label to user@host and the port to 22', async () => {
++    const call = vi.fn(async (method: string) => {
++      if (method === 'ssh.addTarget') {
++        return ok({
++          target: { id: 'ssh-new', label: 'dev@box', host: 'box', port: 22, username: 'dev' },
++          repoReadoptions: []
++        })
++      }
++      if (method === 'ssh.listEditableTargets') {
++        return ok({ targets: [] })
++      }
++      throw new Error(`unexpected call ${method}`)
++    })
++
++    await ENVIRONMENT_HANDLERS['host add'](
++      handlerContext(
++        [
++          ['host', 'box'],
++          ['user', 'dev']
++        ],
++        fakeClient(call)
++      )
++    )
++
++    expect(call).toHaveBeenCalledWith('ssh.addTarget', {
++      target: { label: 'dev@box', host: 'box', port: 22, username: 'dev' }
++    })
++  })
++
++  it('refuses a port outside the SSH range before calling the runtime', async () => {
++    const client = fakeClient(vi.fn())
++
++    await expect(
++      ENVIRONMENT_HANDLERS['host add'](
++        handlerContext(
++          [
++            ['host', 'box'],
++            ['port', '70000']
++          ],
++          client
++        )
++      )
++    ).rejects.toBeInstanceOf(RuntimeClientError)
++    await expect(
++      ENVIRONMENT_HANDLERS['host add'](
++        handlerContext(
++          [
++            ['host', 'box'],
++            ['port', '70000']
++          ],
++          client
++        )
++      )
++    ).rejects.toThrow('--port must be between 1 and 65535.')
++    expect(client.call).not.toHaveBeenCalled()
++  })
++
++  it('rejects --environment instead of registering on another machine', async () => {
++    const client = fakeClient(vi.fn())
++
++    await expect(
++      ENVIRONMENT_HANDLERS['host add'](
++        handlerContext(
++          [
++            ['host', 'box'],
++            ['environment', 'work-laptop']
++          ],
++          client
++        )
++      )
++    ).rejects.toThrow('`--environment` does not retarget `orca host add`.')
++    expect(client.call).not.toHaveBeenCalled()
++  })
++
++  it('translates method_not_found into an incompatible_runtime update hint', async () => {
++    const call = vi.fn(async (method: string) => {
++      throw methodNotFound(method)
++    })
++
++    await expect(
++      ENVIRONMENT_HANDLERS['host add'](handlerContext([['host', 'box']], fakeClient(call)))
++    ).rejects.toMatchObject({
++      code: 'incompatible_runtime',
++      message:
++        'This Orca runtime cannot register SSH hosts from the CLI. Update Orca on that host and try again.'
++    })
++  })
++
++  it('warns when a sibling target points at the same host and port', async () => {
++    const call = vi.fn(async (method: string) => {
++      if (method === 'ssh.addTarget') {
++        return ok({
++          target: { id: 'ssh-new', label: 'new', host: 'box', port: 22, username: 'ci' },
++          repoReadoptions: []
++        })
++      }
++      if (method === 'ssh.listEditableTargets') {
++        return ok({
++          targets: [{ id: 'ssh-old', label: 'old', host: 'box', port: 22, username: 'dev' }]
++        })
++      }
++      throw new Error(`unexpected call ${method}`)
++    })
++
++    await ENVIRONMENT_HANDLERS['host add'](
++      handlerContext(
++        [
++          ['host', 'box'],
++          ['user', 'ci']
++        ],
++        fakeClient(call),
++        false
++      )
++    )
++
++    const result = printResultMock.mock.calls.at(-1)?.[0].result
++    const formatter = printResultMock.mock.calls.at(-1)?.[2]
++    expect(formatter(result)).toContain(
++      'Warning: An existing target "old" (ssh-old) points at the same box:22.'
++    )
++  })
++
++  it('reports workspace re-adoption for a removed target id', async () => {
++    const call = vi.fn(async (method: string) => {
++      if (method === 'ssh.addTarget') {
++        return ok({
++          target: { id: 'ssh-new', label: 'box', host: 'box', port: 22, username: '' },
++          repoReadoptions: [
++            { oldTargetId: 'ssh-old', newTargetId: 'ssh-new', repoIds: ['r1', 'r2'] }
++          ]
++        })
++      }
++      if (method === 'ssh.listEditableTargets') {
++        return ok({ targets: [] })
++      }
++      throw new Error(`unexpected call ${method}`)
++    })
++
++    await ENVIRONMENT_HANDLERS['host add'](
++      handlerContext([['host', 'box']], fakeClient(call), false)
++    )
++
++    const lastCall = printResultMock.mock.calls.at(-1)
++    expect(lastCall?.[2](lastCall?.[0].result)).toContain(
++      'Re-pointed 2 workspace(s) from ssh-old to ssh-new.'
++    )
++  })
++})
+diff --git a/src/cli/hosts/environment.ts b/src/cli/hosts/environment.ts
+index 0e351cbb7cc..e431393092b 100644
+--- a/src/cli/hosts/environment.ts
++++ b/src/cli/hosts/environment.ts
+@@ -13,7 +13,8 @@ import { normalizeTypedName } from '../../shared/text/typed-name-normalization'
+ import { getDefaultUserDataPath } from '../runtime/profile/metadata'
+ import { RuntimeClientError } from '../runtime/connection/types'
+ import type { RuntimeClient } from '../runtime/client'
+-import type { RuntimeRpcSuccess } from '../../shared/remote-runtime/rpc/runtime-rpc-envelope'
++import { HOST_ADD_HANDLERS } from './host-add'
++import { localSuccess } from './local-success-envelope'
+ 
+ import { rejectRemoteSelectionFlags } from '../dispatch/remote-selection-flag-rejection'
+ import { redactRuntimeEnvironment } from '../../shared/remote-runtime/host-catalog/runtime-environments'
+@@ -30,6 +31,7 @@ import { refuseReservedEnvironmentName } from './local-environment-selector'
+ import { listEnvironments } from '../../shared/remote-runtime/host-store/runtime-environment-store'
+ 
+ export const ENVIRONMENT_HANDLERS: Record<string, CommandHandler> = {
++  ...HOST_ADD_HANDLERS,
+   'host name': async ({ client, flags, json }) => {
+     const requestedName = flags.get('name')
+     if (requestedName !== undefined && typeof requestedName !== 'string') {
+@@ -224,14 +226,3 @@ function getRequiredStringFlag(flags: Map<string, string | boolean>, name: strin
+   }
+   return value
+ }
+-
+-function localSuccess<TResult>(result: TResult): RuntimeRpcSuccess<TResult> {
+-  return {
+-    id: 'local',
+-    ok: true,
+-    result,
+-    _meta: {
+-      runtimeId: 'local'
+-    }
+-  }
+-}
+diff --git a/src/cli/hosts/host-add.ts b/src/cli/hosts/host-add.ts
+new file mode 100644
+index 00000000000..59db391128b
+--- /dev/null
++++ b/src/cli/hosts/host-add.ts
+@@ -0,0 +1,130 @@
++import type { CommandHandler } from '../dispatch/dispatch'
++import { printResult } from '../output/command-result-output'
++import {
++  getOptionalNumberFlag,
++  getOptionalStringFlag,
++  getRequiredStringFlag
++} from '../arguments/flags'
++import { rejectRemoteSelectionFlags } from '../dispatch/remote-selection-flag-rejection'
++import { RuntimeClientError, RuntimeRpcFailureError } from '../runtime/connection/types'
++import type { RuntimeClient } from '../runtime/client'
++import type { SshEditableTargetAddResult } from '../../shared/remote-runtime/ssh/ssh-target-management'
++import type { SshRepoReadoption } from '../../shared/remote-runtime/ssh/ssh-types'
++import { localSuccess } from './local-success-envelope'
++
++export const HOST_ADD_HANDLERS: Record<string, CommandHandler> = {
++  // Why: registration writes this machine's own runtime store — the same reason `host list`
++  // refuses runtime selectors instead of answering a half-routed listing.
++  'host add': async ({ client, flags, json }) => {
++    rejectRemoteSelectionFlags(
++      flags,
++      '`orca host add`. It writes this machine’s own Orca runtime’s SSH host store, so a routed answer would change a different machine.',
++      {
++        nextSteps: [
++          'Run `orca host add` on that machine to change the hosts registered there.',
++          'Drop the flag to change this machine’s hosts.'
++        ]
++      }
++    )
++    const host = getRequiredStringFlag(flags, 'host')
++    const username = getOptionalStringFlag(flags, 'user') ?? ''
++    const port = getOptionalNumberFlag(flags, 'port') ?? 22
++    if (!Number.isInteger(port) || port < 1 || port > 65535) {
++      throw new RuntimeClientError('invalid_argument', '--port must be between 1 and 65535.')
++    }
++    // Why: same default the add dialog uses — the label is the default display name.
++    const label = getOptionalStringFlag(flags, 'name') ?? (username ? `${username}@${host}` : host)
++    const identityFile = getOptionalStringFlag(flags, 'key')
++    const jumpHost = getOptionalStringFlag(flags, 'jump')
++    const target = {
++      label,
++      host,
++      port,
++      username,
++      // Why: stored as a path reference exactly as typed — the material is never read here.
++      ...(identityFile ? { identityFile } : {}),
++      ...(jumpHost ? { jumpHost } : {}),
++      ...(flags.get('allow-remote-cli-control') === true ? { allowRemoteCliControl: true } : {})
++    }
++    let added: SshEditableTargetAddResult
++    try {
++      added = (await client.call<SshEditableTargetAddResult>('ssh.addTarget', { target })).result
++    } catch (error) {
++      throwIfRuntimeLacksMethod(error, 'register SSH hosts from the CLI')
++    }
++    const warning = await sameEndpointWarning(client, added.target)
++    printResult(
++      localSuccess({
++        target: added.target,
++        repoReadoptions: added.repoReadoptions,
++        ...(warning ? { warning } : {})
++      }),
++      json,
++      formatHostAddResult
++    )
++  }
++}
++
++// Why: a runtime older than the registration methods answers `method_not_found`; a bare code
++// would read as a bug, so say the host needs an update (same recovery as `host name`).
++function throwIfRuntimeLacksMethod(error: unknown, what: string): never {
++  if (error instanceof RuntimeRpcFailureError && error.code === 'method_not_found') {
++    throw new RuntimeClientError(
++      'incompatible_runtime',
++      `This Orca runtime cannot ${what}. Update Orca on that host and try again.`
++    )
++  }
++  throw error
++}
++
++/** Informational twin-host notice; skipped silently when the host predates the inventory method. */
++async function sameEndpointWarning(
++  client: RuntimeClient,
++  added: { id: string; host: string; port: number; label: string }
++): Promise<string | undefined> {
++  let targets: { id: string; host: string; port: number; label: string }[]
++  try {
++    targets = (
++      await client.call<{ targets: { id: string; host: string; port: number; label: string }[] }>(
++        'ssh.listEditableTargets'
++      )
++    ).result.targets
++  } catch (error) {
++    if (error instanceof RuntimeRpcFailureError && error.code === 'method_not_found') {
++      return undefined
++    }
++    throw error
++  }
++  const twin = targets.find(
++    (target) =>
++      target.id !== added.id &&
++      target.host === added.host &&
++      target.port === added.port &&
++      target.label !== added.label
++  )
++  return twin
++    ? `An existing target "${twin.label}" (${twin.id}) points at the same ${added.host}:${added.port}.`
++    : undefined
++}
++
++type HostAddResult = {
++  target: { id: string; label: string; host: string; port: number }
++  repoReadoptions: SshRepoReadoption[]
++  warning?: string
++}
++
++function formatHostAddResult(result: HostAddResult): string {
++  const lines = [
++    `Registered SSH host ${result.target.label} (${result.target.id}).`,
++    `Use it with --host ssh:${result.target.id}; run \`orca host list\` to see it alongside the other hosts.`
++  ]
++  for (const readoption of result.repoReadoptions) {
++    lines.push(
++      `Re-pointed ${readoption.repoIds.length} workspace(s) from ${readoption.oldTargetId} to ${readoption.newTargetId}.`
++    )
++  }
++  if (result.warning) {
++    lines.push(`Warning: ${result.warning}`)
++  }
++  return lines.join('\n')
++}
+diff --git a/src/cli/hosts/host-handler-groups.ts b/src/cli/hosts/host-handler-groups.ts
+index bc1531b8948..3f4ce5fcf44 100644
+--- a/src/cli/hosts/host-handler-groups.ts
++++ b/src/cli/hosts/host-handler-groups.ts
+@@ -6,6 +6,7 @@ export const HOST_HANDLER_GROUPS: readonly HandlerGroup[] = [
+   {
+     name: 'environment',
+     keys: [
++      'host add',
+       'host name',
+       'host list',
+       'host rm',
+diff --git a/src/cli/hosts/local-success-envelope.ts b/src/cli/hosts/local-success-envelope.ts
+new file mode 100644
+index 00000000000..fe611799e87
+--- /dev/null
++++ b/src/cli/hosts/local-success-envelope.ts
+@@ -0,0 +1,13 @@
++import type { RuntimeRpcSuccess } from '../../shared/remote-runtime/rpc/runtime-rpc-envelope'
++
++/** Envelope for answers this CLI produces locally, so a routed answer is stamped with no runtime. */
++export function localSuccess<TResult>(result: TResult): RuntimeRpcSuccess<TResult> {
++  return {
++    id: 'local',
++    ok: true,
++    result,
++    _meta: {
++      runtimeId: 'local'
++    }
++  }
++}
+diff --git a/src/cli/specs/environment.test.ts b/src/cli/specs/environment.test.ts
+new file mode 100644
+index 00000000000..5f8a967d19d
+--- /dev/null
++++ b/src/cli/specs/environment.test.ts
+@@ -0,0 +1,63 @@
++import { describe, expect, it } from 'vitest'
++import { findCommandSpec, parseArgs, validateCommandAndFlags } from '../arguments/args'
++import { formatCommandHelp } from '../discovery/help'
++import { COMMAND_SPECS } from './index'
++
++function spec(path: string[]) {
++  const found = findCommandSpec(COMMAND_SPECS, path)
++  if (!found) {
++    throw new Error(`no spec for ${path.join(' ')}`)
++  }
++  return found
++}
++
++describe('orca host add command spec', () => {
++  it('declares host add with its registration flags', () => {
++    const add = spec(['host', 'add'])
++    expect(add.summary).toContain('Register an SSH host')
++    expect(add.usage).toContain('--host <host>')
++    for (const flag of [
++      'host',
++      'name',
++      'port',
++      'user',
++      'key',
++      'jump',
++      'allow-remote-cli-control'
++    ]) {
++      expect(add.allowedFlags).toContain(flag)
++    }
++    expect(add.booleanFlags).toContain('allow-remote-cli-control')
++    expect(add.notes?.some((note) => note.includes('never read or copied'))).toBe(true)
++  })
++
++  it('parses --allow-remote-cli-control as a switch and accepts the registration flags', () => {
++    const parsed = parseArgs(
++      ['host', 'add', '--host', 'box.example.org', '--user', 'dev', '--allow-remote-cli-control'],
++      [['host', 'add']],
++      COMMAND_SPECS
++    )
++
++    expect(parsed.flags.get('allow-remote-cli-control')).toBe(true)
++    expect(() => validateCommandAndFlags(COMMAND_SPECS, parsed)).not.toThrow()
++  })
++
++  it('rejects a flag the command does not offer', () => {
++    const parsed = parseArgs(
++      ['host', 'add', '--host', 'box.example.org', '--bogus', 'x'],
++      [['host', 'add']],
++      COMMAND_SPECS
++    )
++
++    expect(() => validateCommandAndFlags(COMMAND_SPECS, parsed)).toThrow(
++      'Unknown flag --bogus for command: host add'
++    )
++  })
++
++  it('describes the registration flags in help output', () => {
++    const addHelp = formatCommandHelp(spec(['host', 'add']))
++    expect(addHelp).toContain('--key <path>')
++    expect(addHelp).toContain('--allow-remote-cli-control')
++    expect(addHelp).toContain('--jump <proxyjump>')
++  })
++})
+diff --git a/src/cli/specs/environment.ts b/src/cli/specs/environment.ts
+index 594ed9ee21a..a1abb59dd53 100644
+--- a/src/cli/specs/environment.ts
++++ b/src/cli/specs/environment.ts
+@@ -3,6 +3,37 @@ import { CLI_GLOBAL_FLAGS as GLOBAL_FLAGS } from '../../shared/cli/cli-argument-
+ import { LOCAL_COMMAND_FLAGS } from '../arguments/args'
+ 
+ export const ENVIRONMENT_COMMAND_SPECS: CommandSpec[] = [
++  {
++    path: ['host', 'add'],
++    summary: 'Register an SSH host this Orca runtime can target',
++    usage:
++      'orca host add --host <host> [--name <label>] [--port <n>] [--user <u>] [--key <path>] [--jump <proxyjump>] [--allow-remote-cli-control] [--json]',
++    allowedFlags: [
++      ...LOCAL_COMMAND_FLAGS,
++      'host',
++      'name',
++      'port',
++      'user',
++      'key',
++      'jump',
++      'allow-remote-cli-control'
++    ],
++    booleanFlags: ['allow-remote-cli-control'],
++    notes: [
++      'Registers the host in this machine’s own Orca runtime — the same store the app’s Settings › Hosts pane reads.',
++      '--key stores the private key file path as a reference, exactly as typed, from this machine’s point of view; the key material is never read or copied.',
++      '--name defaults to user@host, and port defaults to 22.',
++      'A duplicate is refused on the connection endpoint (host, port and username), not the display name: a blank --user matches any existing user on that host and port. `orca host list` shows what is registered.',
++      'Adding a host whose id was removed earlier re-points that host’s orphaned workspaces onto the new id and says so.',
++      'Use the registered id afterwards: `orca host rm --host ssh:<target-id>` removes it, and `orca host list` prints that flag.',
++      '--environment and --pairing-code are rejected rather than ignored: registration writes this machine’s store, so a routed answer would register on the wrong machine.'
++    ],
++    examples: [
++      'orca host add --host build.internal',
++      'orca host add --host box.example.org --port 2222 --user dev --key ~/.ssh/id_ed25519 --name railans-box-1',
++      'orca host add --host box.internal --allow-remote-cli-control --json'
++    ]
++  },
+   {
+     path: ['host', 'name'],
+     summary: 'Show or set the name this Orca runtime reports to connected clients',
+-- 
+2.34.1
+

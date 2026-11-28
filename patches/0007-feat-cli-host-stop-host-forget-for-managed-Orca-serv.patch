@@ -1,0 +1,494 @@
+From 3ac49bc891a666d178fe0144836d942267ac4c75 Mon Sep 17 00:00:00 2001
+From: youyouhe <6175872+youyouhe@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:33:16 +0800
+Subject: [PATCH] feat(cli): `host stop` / `host forget` for managed Orca
+ servers
+
+Both actions existed only in the desktop UI, and `orca environment stop` /
+`orca environment forget` need the desktop action registry that headless
+`orca serve` never registers.
+
+- `host forget` calls the new `managedServer.forgetLocal`: the desktop Forget's
+  local unlink, wired by headless serve before the RPC bind, without contacting
+  the host. The SSH target goes with the registration only when this runtime
+  created it.
+- `host stop` keeps `managedServer.stop` and stays desktop-only, like
+  `orca environment stop`.
+- Both require --yes, and a refusal is an error, never a success line. A
+  desktop runtime is pointed at `orca environment forget`.
+
+Same change as upstream PR stablyai/orca#51081, laid out for this base:
+methods register through ALL_RPC_METHODS here (no lazy groups yet), the wiring
+sits in registerHeadlessServeSshHandlers, and the handlers live in their own
+file to stay under the line cap. No WSL-hosted managed server exists here yet.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ docs/site/content/docs/cli/reference.mdx      | 12 +++
+ src/cli/dispatch/remote-selection-scope.ts    |  3 +
+ src/cli/hosts/environment.ts                  |  2 +
+ src/cli/hosts/host-handler-groups.ts          |  2 +
+ src/cli/hosts/host-lifecycle.ts               | 70 ++++++++++++++
+ .../hosts/managed-server-lifecycle.test.ts    | 93 +++++++++++++++++++
+ src/cli/hosts/managed-server.ts               |  4 +-
+ src/cli/specs/environment.ts                  | 28 ++++++
+ .../rpc/methods/managed-servers-local.ts      | 47 ++++++++++
+ .../rpc/methods/rpc-method-registry.ts        |  2 +
+ .../headless-serve-forget-wiring.ts           | 28 ++++++
+ .../headless-serve-ssh-registration.ts        |  4 +
+ .../rpc-params-catalog.generated.ts           |  1 +
+ 13 files changed, 294 insertions(+), 2 deletions(-)
+ create mode 100644 src/cli/hosts/host-lifecycle.ts
+ create mode 100644 src/cli/hosts/managed-server-lifecycle.test.ts
+ create mode 100644 src/main/runtime/rpc/methods/managed-servers-local.ts
+ create mode 100644 src/main/startup/serve-launch/headless-serve-forget-wiring.ts
+
+diff --git a/docs/site/content/docs/cli/reference.mdx b/docs/site/content/docs/cli/reference.mdx
+index e7b79d56468..8c1f60afc60 100644
+--- a/docs/site/content/docs/cli/reference.mdx
++++ b/docs/site/content/docs/cli/reference.mdx
+@@ -77,6 +77,18 @@ orca host rm --host ssh:<target-id> --json
+ 
+ It removes the target the same way Settings does, so the passive `~/.ssh/config` import does not add the alias back on the next launch. It takes only the `ssh:<target-id>` form, not the bare name, because it deletes data. It refuses `--host local`, paired servers (use `orca environment rm`), and an id this Orca host does not have.
+ 
++Retire the managed Orca server on an SSH host, by the name `orca environment list` prints. The two commands are alternatives:
++
++```bash
++# The host still answers: stop the server, then remove the record once the host proves it exited.
++orca host stop --environment <server> --yes --json
++
++# The machine is gone: remove the record without contacting the host. Nothing on the host is stopped.
++orca host forget --environment <server> --yes --json
++```
++
++`host stop` needs a desktop runtime, like `orca environment stop`; on a headless `orca serve` it fails with `managed_server_unavailable` and nothing is removed. `host forget` is for a headless `orca serve`, where `orca environment forget` refuses. Do not fall back to it after a failed `host stop` on a server that may still be running: the registration would go while the server keeps running. Both require `--yes`, and a refusal is an error rather than a success line.
++
+ ## Runtime commands
+ 
+ ```bash
+diff --git a/src/cli/dispatch/remote-selection-scope.ts b/src/cli/dispatch/remote-selection-scope.ts
+index 2c5ba5463d4..a44b4e7242e 100644
+--- a/src/cli/dispatch/remote-selection-scope.ts
++++ b/src/cli/dispatch/remote-selection-scope.ts
+@@ -11,6 +11,9 @@ export function ignoresRemoteSelection(commandPath: readonly string[]): boolean
+     commandPath.join(' ') === 'host add' ||
+     // Removes ids that `host list` printed from this runtime; an ambient selection must not retarget it.
+     commandPath.join(' ') === 'host rm' ||
++    // Managed-server lifecycle is this runtime's own state; an ambient selection must not retarget it.
++    commandPath.join(' ') === 'host stop' ||
++    commandPath.join(' ') === 'host forget' ||
+     commandPath[0] === 'serve' ||
+     // `agent hooks` configures this machine; launch and the ID commands act on the selected host.
+     (commandPath[0] === 'agent' && commandPath[1] === 'hooks') ||
+diff --git a/src/cli/hosts/environment.ts b/src/cli/hosts/environment.ts
+index c9a7157bb02..983ac738cc0 100644
+--- a/src/cli/hosts/environment.ts
++++ b/src/cli/hosts/environment.ts
+@@ -16,6 +16,7 @@ import { getDefaultUserDataPath } from '../runtime/profile/metadata'
+ import { RuntimeClientError } from '../runtime/connection/types'
+ import type { RuntimeClient } from '../runtime/client'
+ import { HOST_ADD_HANDLERS } from './host-add'
++import { HOST_LIFECYCLE_HANDLERS } from './host-lifecycle'
+ import { localSuccess } from './local-success-envelope'
+ 
+ import { rejectRemoteSelectionFlags } from '../dispatch/remote-selection-flag-rejection'
+@@ -34,6 +35,7 @@ import { listEnvironments } from '../../shared/remote-runtime/host-store/runtime
+ 
+ export const ENVIRONMENT_HANDLERS: Record<string, CommandHandler> = {
+   ...HOST_ADD_HANDLERS,
++  ...HOST_LIFECYCLE_HANDLERS,
+   'host name': async ({ client, flags, json }) => {
+     const requestedName = flags.get('name')
+     if (requestedName !== undefined && typeof requestedName !== 'string') {
+diff --git a/src/cli/hosts/host-handler-groups.ts b/src/cli/hosts/host-handler-groups.ts
+index 8102f656bd9..0d399376e19 100644
+--- a/src/cli/hosts/host-handler-groups.ts
++++ b/src/cli/hosts/host-handler-groups.ts
+@@ -10,6 +10,8 @@ export const HOST_HANDLER_GROUPS: readonly HandlerGroup[] = [
+       'host name',
+       'host list',
+       'host rm',
++      'host stop',
++      'host forget',
+       'host test',
+       'environment add',
+       'environment list',
+diff --git a/src/cli/hosts/host-lifecycle.ts b/src/cli/hosts/host-lifecycle.ts
+new file mode 100644
+index 00000000000..286558928fc
+--- /dev/null
++++ b/src/cli/hosts/host-lifecycle.ts
+@@ -0,0 +1,70 @@
++import type { CommandHandler } from '../dispatch/dispatch'
++import { RuntimeClientError } from '../runtime/connection/types'
++import type { RuntimeRpcSuccess } from '../../shared/remote-runtime/rpc/runtime-rpc-envelope'
++import type {
++  OrcadManagedForgetResult,
++  OrcadManagedStopResult
++} from '../../shared/remote-runtime/orcad-lifecycle/orcad-managed-runtime'
++import { report } from './managed-server'
++
++export const HOST_LIFECYCLE_HANDLERS: Record<string, CommandHandler> = {
++  // Managed-server lifecycle: Settings' Stop…/Forget… without the desktop UI.
++  'host stop': async ({ client, flags, json }) => {
++    const selector = requireManagementSelector(flags, '`orca host stop`')
++    if (flags.get('yes') !== true) {
++      throw new RuntimeClientError(
++        'confirmation_required',
++        `Stopping ${selector} ends its terminals and unlinks it from this machine. Re-run with --yes to confirm.`
++      )
++    }
++    const response = await client.call<OrcadManagedStopResult>('managedServer.stop', { selector })
++    report(response, json, ['unlinked'], () => `Stopped the Orca server on ${selector}.`)
++  },
++  'host forget': async ({ client, flags, json }) => {
++    const selector = requireManagementSelector(flags, '`orca host forget`')
++    if (flags.get('yes') !== true) {
++      throw new RuntimeClientError(
++        'confirmation_required',
++        `Forgetting ${selector} unlinks it from this machine without contacting its host. Re-run with --yes to confirm.`
++      )
++    }
++    // Headless serve publishes no managed-server actions, so forget has its own local method.
++    let response: RuntimeRpcSuccess<OrcadManagedForgetResult>
++    try {
++      response = await client.call<OrcadManagedForgetResult>('managedServer.forgetLocal', {
++        selector
++      })
++    } catch (error) {
++      if (error instanceof RuntimeClientError && error.code === 'method_not_found') {
++        throw new RuntimeClientError(
++          'incompatible_runtime',
++          'This Orca runtime predates `orca host forget`. Update Orca on that host and try again.'
++        )
++      }
++      throw error
++    }
++    report(
++      response,
++      json,
++      ['forgotten'],
++      () => `Forgot the Orca server registration ${selector} (host not contacted).`,
++      (result) =>
++        'code' in result && result.code === 'managed_server_unavailable'
++          ? `On a desktop runtime, run \`orca environment forget --environment ${selector} --yes\` instead.`
++          : null
++    )
++  }
++}
++
++/** Managed-server lifecycle takes the server selector env-list prints, not `--host ssh:<id>`. */
++function requireManagementSelector(flags: Map<string, string | boolean>, what: string): string {
++  const selector = flags.get('environment')
++  if (typeof selector === 'string' && selector.trim().length > 0) {
++    return selector.trim()
++  }
++  throw new RuntimeClientError(
++    'invalid_argument',
++    `${what} needs --environment <server>: the selector \`orca environment list\` prints.`,
++    { nextSteps: ['Run `orca environment list` and pass its id or name.'] }
++  )
++}
+diff --git a/src/cli/hosts/managed-server-lifecycle.test.ts b/src/cli/hosts/managed-server-lifecycle.test.ts
+new file mode 100644
+index 00000000000..2d37db891da
+--- /dev/null
++++ b/src/cli/hosts/managed-server-lifecycle.test.ts
+@@ -0,0 +1,93 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import type { HandlerContext } from '../dispatch/dispatch'
++import { RuntimeClientError } from '../runtime/connection/types'
++import { ENVIRONMENT_HANDLERS } from './environment'
++
++const printResultMock = vi.hoisted(() => vi.fn())
++
++vi.mock('../output/command-result-output', () => ({ printResult: printResultMock }))
++
++function fakeClient(call: (method: string, params?: unknown) => Promise<unknown>) {
++  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: handlers only use call.
++  return { call } as unknown as HandlerContext['client']
++}
++
++function handlerContext(
++  flags: [string, string | boolean][],
++  client: HandlerContext['client']
++): HandlerContext {
++  return { flags: new Map(flags), client, cwd: '/tmp/repo', json: true }
++}
++
++function ok(result: unknown) {
++  return { id: 'req', ok: true, result, _meta: { runtimeId: 'local' } }
++}
++
++const confirmed: [string, string | boolean][] = [
++  ['environment', 'box-a'],
++  ['yes', true]
++]
++const unconfirmed: [string, string | boolean][] = [['environment', 'box-a']]
++
++beforeEach(() => {
++  vi.clearAllMocks()
++})
++
++describe('host stop / host forget', () => {
++  it('demands --yes before it reaches the runtime', async () => {
++    const client = fakeClient(async () => {
++      throw new Error('must not call the runtime')
++    })
++
++    for (const command of ['host stop', 'host forget']) {
++      await expect(
++        ENVIRONMENT_HANDLERS[command](handlerContext(unconfirmed, client))
++      ).rejects.toMatchObject({ code: 'confirmation_required' })
++    }
++  })
++
++  it('reports a refused stop as an error, never as a success', async () => {
++    const client = fakeClient(async () =>
++      ok({ outcome: 'refused', verdict: 'live', code: 'orcad_stop_live', reason: 'Terminals' })
++    )
++
++    await expect(
++      ENVIRONMENT_HANDLERS['host stop'](handlerContext(confirmed, client))
++    ).rejects.toMatchObject({ code: 'managed_server_refused' })
++    expect(printResultMock).not.toHaveBeenCalled()
++  })
++
++  it('points a runtime without the local forget at the desktop command', async () => {
++    const client = fakeClient(async () =>
++      ok({
++        outcome: 'refused',
++        verdict: 'unverifiable',
++        code: 'managed_server_unavailable',
++        reason: 'Not wired'
++      })
++    )
++
++    const error: unknown = await ENVIRONMENT_HANDLERS['host forget'](
++      handlerContext(confirmed, client)
++    ).catch((caught: unknown) => caught)
++
++    expect(error).toBeInstanceOf(RuntimeClientError)
++    if (!(error instanceof RuntimeClientError)) {
++      throw new Error('expected a refusal error')
++    }
++    expect(error.code).toBe('managed_server_refused')
++    expect(error.message).toContain('orca environment forget')
++    expect(error.message).not.toContain('Update Orca')
++    expect(printResultMock).not.toHaveBeenCalled()
++  })
++
++  it('names an older runtime when the local forget method is missing', async () => {
++    const client = fakeClient(async () => {
++      throw new RuntimeClientError('method_not_found', 'Unknown method: managedServer.forgetLocal')
++    })
++
++    await expect(
++      ENVIRONMENT_HANDLERS['host forget'](handlerContext(confirmed, client))
++    ).rejects.toMatchObject({ code: 'incompatible_runtime' })
++  })
++})
+diff --git a/src/cli/hosts/managed-server.ts b/src/cli/hosts/managed-server.ts
+index 8a429ba5902..259c1e4513e 100644
+--- a/src/cli/hosts/managed-server.ts
++++ b/src/cli/hosts/managed-server.ts
+@@ -32,7 +32,7 @@ function unsupported(): RuntimeClientError {
+   return new RuntimeClientError('incompatible_runtime', UNSUPPORTED_MESSAGE)
+ }
+ 
+-async function callManagedServer<TResult>(
++export async function callManagedServer<TResult>(
+   { client }: HandlerContext,
+   method: string,
+   params: Record<string, unknown>
+@@ -87,7 +87,7 @@ function selectorOf(context: HandlerContext): { selector: string } {
+ type Outcome = { outcome: string; code?: string; reason?: string }
+ 
+ /** Reject unknown outcomes so newer-server responses cannot silently print undefined. */
+-function report<TResult extends Outcome, TSettled extends TResult['outcome']>(
++export function report<TResult extends Outcome, TSettled extends TResult['outcome']>(
+   response: RuntimeRpcSuccess<TResult>,
+   json: boolean,
+   settled: readonly TSettled[],
+diff --git a/src/cli/specs/environment.ts b/src/cli/specs/environment.ts
+index b665dcbc4ec..ceacfa58fb0 100644
+--- a/src/cli/specs/environment.ts
++++ b/src/cli/specs/environment.ts
+@@ -74,6 +74,34 @@ export const ENVIRONMENT_COMMAND_SPECS: CommandSpec[] = [
+     ],
+     examples: ['orca host test --host ssh:ssh-1783599077486-fyasux']
+   },
++  {
++    path: ['host', 'stop'],
++    destructive: true,
++    summary: 'Stop the Orca server on an SSH host (same as Stop… in Settings)',
++    usage: 'orca host stop --environment <server> --yes [--json]',
++    allowedFlags: [...LOCAL_COMMAND_FLAGS, 'environment', 'yes'],
++    notes: [
++      'Stops the managed Orca server on that host, proving the exit before the record is released.',
++      'Desktop runtime only, like `orca environment stop`: a headless `orca serve` answers `managed_server_unavailable`.',
++      'A refusal (live terminals, unreachable daemon) is reported as an error, not a success.',
++      'Takes the server selector `orca environment list` prints (id or name), not `ssh:<id>`.'
++    ],
++    examples: ['orca host stop --environment build-box --yes']
++  },
++  {
++    path: ['host', 'forget'],
++    destructive: true,
++    summary: 'Forget a managed server whose host is gone (same as Forget… in Settings)',
++    usage: 'orca host forget --environment <server> --yes [--json]',
++    allowedFlags: [...LOCAL_COMMAND_FLAGS, 'environment', 'yes'],
++    notes: [
++      'Does not contact the host: it drops the local registration and reports the outcome as unverifiable.',
++      'Headless `orca serve` only, where `orca environment forget` refuses: a desktop runtime answers with a pointer to `orca environment forget`.',
++      'An SSH target this Orca runtime created is removed with the registration; a user-created target the server merely used keeps its place.',
++      'Use `host stop` when the host still answers; forgetting cannot prove the server stopped.'
++    ],
++    examples: ['orca host forget --environment build-box --yes']
++  },
+   {
+     path: ['host', 'rm'],
+     destructive: true,
+diff --git a/src/main/runtime/rpc/methods/managed-servers-local.ts b/src/main/runtime/rpc/methods/managed-servers-local.ts
+new file mode 100644
+index 00000000000..a95b84ab796
+--- /dev/null
++++ b/src/main/runtime/rpc/methods/managed-servers-local.ts
+@@ -0,0 +1,47 @@
++import { defineMethod } from '../core'
++import { ManagedServerSelector } from '../../../../shared/rpc-contract/host-management/managed-server-params'
++import type {
++  OrcadManagedForgetResult,
++  OrcadManagedRefusal
++} from '../../../../shared/remote-runtime/orcad-lifecycle/orcad-managed-runtime'
++import { getSshTargetRegistryStore } from '../../../ssh/targets/ssh-target-registry'
++import { isRuntimeOwnedSshTarget } from '../../../ssh/targets/ssh-target-runtime-ownership'
++
++type ForgetImpl = (selector: string) => Promise<OrcadManagedForgetResult>
++
++// Headless serve registers no managed-server actions, so `managedServer.forget` is unavailable there.
++let wiredForget: ForgetImpl | null = null
++
++export function wireManagedServerForgetLocal(impl: ForgetImpl | null): void {
++  wiredForget = impl
++}
++
++const notWired: OrcadManagedRefusal = {
++  outcome: 'refused',
++  verdict: 'unverifiable',
++  code: 'managed_server_unavailable',
++  reason: 'This runtime does not offer `host forget`; only headless `orca serve` wires it.'
++}
++
++export const MANAGED_SERVER_LOCAL_METHODS = [
++  defineMethod({
++    name: 'managedServer.forgetLocal',
++    permission: 'host-admin',
++    params: ManagedServerSelector,
++    handler: async (params) => {
++      if (!wiredForget) {
++        return notWired
++      }
++      const result = await wiredForget(params.selector)
++      // The unlink only releases a fenced user target's claim; one this runtime created goes too.
++      if (result.outcome === 'forgotten' && result.sshTargetId) {
++        const store = getSshTargetRegistryStore()
++        const target = store?.getTarget(result.sshTargetId)
++        if (store && target && isRuntimeOwnedSshTarget(target)) {
++          store.removeTarget(result.sshTargetId)
++        }
++      }
++      return result
++    }
++  })
++]
+diff --git a/src/main/runtime/rpc/methods/rpc-method-registry.ts b/src/main/runtime/rpc/methods/rpc-method-registry.ts
+index fd9a1d9f244..5326fdb3302 100644
+--- a/src/main/runtime/rpc/methods/rpc-method-registry.ts
++++ b/src/main/runtime/rpc/methods/rpc-method-registry.ts
+@@ -54,6 +54,7 @@ import { LINEAR_AGENT_ACCESS_METHODS } from './integrations/linear/linear-agent-
+ import { JIRA_METHODS } from './integrations/jira/jira'
+ import { SSH_METHODS } from './ssh/ssh'
+ import { MANAGED_SERVER_METHODS } from './host-management/managed-server'
++import { MANAGED_SERVER_LOCAL_METHODS } from './managed-servers-local'
+ import { RECIPE_VM_WAKE_METHODS } from './host-management/recipe-vm-wake'
+ import { ENVIRONMENT_DOCTOR_METHODS } from './host-management/environment-doctor'
+ import { SPEECH_METHODS } from './speech/speech'
+@@ -246,6 +247,7 @@ const SERVICE_RPC_METHODS = [
+   ...JIRA_METHODS,
+   ...SSH_METHODS,
+   ...MANAGED_SERVER_METHODS,
++  ...MANAGED_SERVER_LOCAL_METHODS,
+   ...RECIPE_VM_WAKE_METHODS,
+   ...ENVIRONMENT_DOCTOR_METHODS,
+   ...SPEECH_METHODS,
+diff --git a/src/main/startup/serve-launch/headless-serve-forget-wiring.ts b/src/main/startup/serve-launch/headless-serve-forget-wiring.ts
+new file mode 100644
+index 00000000000..929976fc68d
+--- /dev/null
++++ b/src/main/startup/serve-launch/headless-serve-forget-wiring.ts
+@@ -0,0 +1,28 @@
++import { wireManagedServerForgetLocal } from '../../runtime/rpc/methods/managed-servers-local'
++import { forgetManagedOrcadEnvironment } from '../../managed-server/lifecycle/orcad-runtime-decommission'
++import { retireRemovedRuntimeEnvironment } from '../../ipc/runtime-environments/catalog/runtime-environment-removal-cleanup'
++import { releaseUnlinkedHostTransport } from '../../ipc/ssh/ssh-session-teardown'
++import { invalidateRuntimeEnvironmentTransport } from '../../ipc/runtime-environments/runtime-environments'
++import type { Store } from '../../persistence/loading-store/store'
++
++// The forget half of Settings' Forget… for headless serve, which registers no managed-server actions.
++export function wireHeadlessServeForgetLocal(store: Store, userDataPath: () => string): void {
++  wireManagedServerForgetLocal(async (selector) =>
++    forgetManagedOrcadEnvironment(
++      userDataPath(),
++      { selector },
++      {
++        isActiveEnvironment: (environmentId) =>
++          store.getSettings().activeRuntimeEnvironmentId === environmentId,
++        retireLocalState: (environmentId) =>
++          retireRemovedRuntimeEnvironment(
++            environmentId,
++            invalidateRuntimeEnvironmentTransport,
++            store,
++            userDataPath()
++          ),
++        releaseHostTransport: releaseUnlinkedHostTransport
++      }
++    )
++  )
++}
+diff --git a/src/main/startup/serve-launch/headless-serve-ssh-registration.ts b/src/main/startup/serve-launch/headless-serve-ssh-registration.ts
+index dd8b184df9b..009b8f69bd5 100644
+--- a/src/main/startup/serve-launch/headless-serve-ssh-registration.ts
++++ b/src/main/startup/serve-launch/headless-serve-ssh-registration.ts
+@@ -1,7 +1,9 @@
+ import type { Store } from '../../persistence/loading-store/store'
+ import type { OrcaRuntimeService } from '../../runtime/orca-runtime'
+ import { registerSshHandlers } from '../../ipc/ssh/ssh'
++import { app } from 'electron'
+ import { mainProcessState as state } from '../main-process-state'
++import { wireHeadlessServeForgetLocal } from './headless-serve-forget-wiring'
+ 
+ /** Register SSH before any window so headless serve can list/connect targets (#25886, #8489); later window registration is idempotent. */
+ export async function registerHeadlessServeSshHandlers(
+@@ -9,4 +11,6 @@ export async function registerHeadlessServeSshHandlers(
+   runtime: OrcaRuntimeService
+ ): Promise<void> {
+   await registerSshHandlers(store, () => state.mainWindow ?? null, runtime)
++  // Same before-bind spot: a client arriving during startup must not meet an unwired forget.
++  wireHeadlessServeForgetLocal(store, () => app.getPath('userData'))
+ }
+diff --git a/src/shared/rpc-contract/rpc-params-catalog.generated.ts b/src/shared/rpc-contract/rpc-params-catalog.generated.ts
+index a5d35390cce..a755b2a361f 100644
+--- a/src/shared/rpc-contract/rpc-params-catalog.generated.ts
++++ b/src/shared/rpc-contract/rpc-params-catalog.generated.ts
+@@ -1931,6 +1931,7 @@ export const RPC_PARAMS_BY_METHOD = {
+   'managedRuntime.subscribe': ManagedRuntimeAgentParams,
+   'managedServer.cancelStop': ManagedServerSelector,
+   'managedServer.forget': ManagedServerSelector,
++  'managedServer.forgetLocal': ManagedServerSelector,
+   'managedServer.recover': ManagedServerRecover,
+   'managedServer.rollback': ManagedServerSelector,
+   'managedServer.status': ManagedServerSelector,
+-- 
+2.34.1
+

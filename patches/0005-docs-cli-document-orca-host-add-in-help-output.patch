@@ -1,0 +1,61 @@
+From 155945996805b992aa6805156f4cea2396b2f4ea Mon Sep 17 00:00:00 2001
+From: youyouhe <6175872+youyouhe@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 00:35:26 +0800
+Subject: [PATCH 5/6] docs(cli): document `orca host add` in help output
+
+Add the command to the root help's Hosts section and examples, and give
+its registration flags command-scoped descriptions.
+---
+ src/cli/discovery/command-scoped-flag-help.ts | 10 ++++++++++
+ src/cli/discovery/root-help-text-primary.ts   |  1 +
+ src/cli/discovery/root-help-text-secondary.ts |  1 +
+ 3 files changed, 12 insertions(+)
+
+diff --git a/src/cli/discovery/command-scoped-flag-help.ts b/src/cli/discovery/command-scoped-flag-help.ts
+index 11465b196e5..34e09560bea 100644
+--- a/src/cli/discovery/command-scoped-flag-help.ts
++++ b/src/cli/discovery/command-scoped-flag-help.ts
+@@ -13,6 +13,16 @@ const SKILLS_FORCE_FLAG_HELP =
+   '--force                Replace skipped copies where possible, moving each to ~/.agents/.orca-skill-backups first.'
+ 
+ const COMMAND_SCOPED_FLAG_HELP: Record<string, Record<string, string>> = {
++  'host add': {
++    host: '--host <host>           SSH hostname or IP to register (not the --host ssh:<id> target selector)',
++    name: '--name <label>          Display name; defaults to user@host',
++    port: '--port <n>              SSH port (default 22)',
++    user: '--user <u>              SSH username; may be empty, like the app’s add dialog',
++    key: '--key <path>            Private key file path, stored as a reference from this machine’s view; never read or copied',
++    jump: '--jump <proxyjump>      Jump host (ProxyJump) to reach the target through',
++    'allow-remote-cli-control':
++      '--allow-remote-cli-control   Let that host’s orca CLI control this Orca beyond its own terminals (default off)'
++  },
+   'bot item add': {
+     title: BOT_ITEM_TITLE_HELP,
+     for: '--for bot:<name>       Make the item for another bot'
+diff --git a/src/cli/discovery/root-help-text-primary.ts b/src/cli/discovery/root-help-text-primary.ts
+index a51732631e1..e17c97a9d68 100644
+--- a/src/cli/discovery/root-help-text-primary.ts
++++ b/src/cli/discovery/root-help-text-primary.ts
+@@ -41,6 +41,7 @@ export const ROOT_HELP_TEXT_PRIMARY = [
+   '  artifacts                 Publish, list, update, and manage shared Orca artifacts',
+   '',
+   'Hosts:',
++  '  host add                  Register an SSH host this Orca runtime can target',
+   '  host list                 List targetable machines and how to name each one',
+   '  host rm                   Remove a saved SSH target',
+   '',
+diff --git a/src/cli/discovery/root-help-text-secondary.ts b/src/cli/discovery/root-help-text-secondary.ts
+index 543f7051862..3dcbba9a265 100644
+--- a/src/cli/discovery/root-help-text-secondary.ts
++++ b/src/cli/discovery/root-help-text-secondary.ts
+@@ -45,6 +45,7 @@ export const ROOT_HELP_TEXT_SECONDARY = [
+   '  orca account add [--agent claude|codex] [--json]',
+   '  orca account list [--json]',
+   '  orca account select --agent claude --account <id|email|system> [--json]',
++  '  orca host add --host <host> [--name <label>] [--port <n>] [--user <u>] [--key <path>] [--jump <proxyjump>] [--allow-remote-cli-control] [--json]',
+   '  orca host list [--json]',
+   '  orca host rm --host ssh:<target-id> [--json]',
+   '  orca environment add --name <name> --pairing-code <code> [--json]',
+-- 
+2.34.1
+
