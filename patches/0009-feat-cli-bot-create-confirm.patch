@@ -1,0 +1,302 @@
+From e3b59bf81d984becbac0f3323138202d2cc3e413 Mon Sep 17 00:00:00 2001
+From: youyouhe <6175872+youyouhe@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 01:52:47 +0800
+Subject: [PATCH] =?UTF-8?q?feat(cli):=20bot=20create=20--confirm=20?=
+ =?UTF-8?q?=E7=BB=8F=20owner-CLI=20RPC=20=E7=9B=B4=E6=8E=A5=E5=BB=BA=20bot?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 新增 bots.createOwner（host-admin）：绕过 bots.create 的 ownerOnly（local-cli 一律视为 agent），走同一创建 + 首次 kickoff 逻辑
+- bots.create 的普通/模板分支复用 createOwnerBot，行为不变
+- 重生成 RPC catalog；CLI --confirm 改调新方法，--offer 不变
+- 客户端保留 readInjectedAgentSessionId 拒绝（bot 不能建 bot）
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ src/cli/bots/bot-create.ts                    | 90 +++++++++++++++++--
+ src/cli/specs/bot.ts                          | 10 ++-
+ src/main/runtime/rpc/methods/bots-create.ts   | 67 ++++++++++++--
+ src/main/runtime/rpc/methods/bots.ts          |  3 +-
+ .../rpc-params-catalog.generated.ts           |  1 +
+ 5 files changed, 156 insertions(+), 15 deletions(-)
+
+diff --git a/src/cli/bots/bot-create.ts b/src/cli/bots/bot-create.ts
+index 90ad9430008..c6108b42f4b 100644
+--- a/src/cli/bots/bot-create.ts
++++ b/src/cli/bots/bot-create.ts
+@@ -1,6 +1,12 @@
+-// `orca bot create --offer`: shows the owner a card proposing a new bot, which creates nothing until
+-// they press Create bot. Creating a bot is the owner's, in Orca.
++// `orca bot create --confirm`: creates a bot from this computer's shell. From a bot's chat only
++// `--offer` works: it shows the owner a card, which creates nothing until they press Create bot.
+ import { readInjectedAgentSessionId } from '../../shared/agent-session/lifecycle/launch/agent-session-caller-env'
++import { BOT_AGENTS, isBotAgent, type Bot } from '../../shared/bot-types'
++import {
++  proposalCreateParams,
++  templateProposal,
++  type BotProposal
++} from '../../shared/bots/bot-proposal'
+ import { BOT_TEMPLATES, botTemplate } from '../../shared/bots/bot-templates'
+ import type { HandedWorkspace } from '../../shared/bots/bot-made-for-workspaces'
+ import type {
+@@ -102,15 +108,87 @@ async function offer({ flags, client, json }: Parameters<CommandHandler>[0]): Pr
+   printResult(result, json, (value) => value.message)
+ }
+ 
++async function createConfirmed({
++  flags,
++  client,
++  json
++}: Parameters<CommandHandler>[0]): Promise<void> {
++  if (readInjectedAgentSessionId()) {
++    throw new RuntimeClientError(
++      'invalid_argument',
++      'A bot can’t create a bot. Propose one with --offer; your owner creates it from the card.'
++    )
++  }
++  const templateId = getOptionalStringFlag(flags, 'template')
++  const template = templateId === undefined ? null : botTemplate(templateId)
++  if (templateId !== undefined && !template) {
++    throw new RuntimeClientError(
++      'invalid_argument',
++      `--template is one of: ${BOT_TEMPLATES.map((entry) => entry.id).join(', ')}`
++    )
++  }
++  const purpose = getOptionalStringFlag(flags, 'purpose') ?? template?.line
++  if (!purpose) {
++    throw new RuntimeClientError(
++      'invalid_argument',
++      '--confirm needs --purpose: what the bot is for, in one sentence.'
++    )
++  }
++  const agent = getOptionalStringFlag(flags, 'agent') ?? 'claude'
++  if (!isBotAgent(agent)) {
++    throw new RuntimeClientError(
++      'invalid_argument',
++      `Bots can’t run on ${agent}; use one of: ${BOT_AGENTS.join(', ')}.`
++    )
++  }
++  const field = (name: 'watches' | 'does' | 'reports') =>
++    getOptionalStringFlag(flags, name) ?? template?.[name]
++  const watches = field('watches')
++  const does = field('does')
++  const reports = field('reports')
++  const worktrees = await worktreesOf(client, getRepeatedStringFlag(flags, 'worktree'))
++  const proposal: BotProposal = {
++    ...(template ? templateProposal(template) : {}),
++    name: getRequiredStringFlag(flags, 'name'),
++    purpose,
++    ...(watches ? { watches } : {}),
++    ...(does ? { does } : {}),
++    ...(reports ? { reports } : {}),
++    ...(worktrees.length ? { worktrees } : {})
++  }
++  const result = await callBots<{ bot: Bot }>(
++    client,
++    'bots.createOwner',
++    proposalCreateParams(proposal, agent, { templatePackages: true })
++  )
++  printResult(
++    result,
++    json,
++    ({ bot }) => `${bot.name} (${bot.agent})  id: ${bot.id}  folder: ${bot.folder}`
++  )
++}
++
+ export const BOT_CREATE_HANDLERS: Record<string, CommandHandler> = {
+   'bot create': async (context) => {
+-    // Only the owner creates a bot, in Orca; from the CLI a bot can only propose one.
+-    if (!context.flags.has('offer')) {
++    const wantsOffer = context.flags.has('offer')
++    const wantsConfirm = context.flags.has('confirm')
++    if (wantsOffer && wantsConfirm) {
+       throw new RuntimeClientError(
+         'invalid_argument',
+-        'A bot can’t create a bot. Propose one with --offer; your owner creates it from the card.'
++        '--offer and --confirm are mutually exclusive: --confirm creates a bot from this computer, --offer proposes one from a bot’s chat.'
+       )
+     }
+-    await offer(context)
++    if (wantsConfirm) {
++      await createConfirmed(context)
++      return
++    }
++    if (wantsOffer) {
++      await offer(context)
++      return
++    }
++    throw new RuntimeClientError(
++      'invalid_argument',
++      'Choose --confirm to create a bot from this computer, or --offer (from a bot’s chat) to propose one to your owner.'
++    )
+   }
+ }
+diff --git a/src/cli/specs/bot.ts b/src/cli/specs/bot.ts
+index b2ff49febeb..c687b4680f7 100644
+--- a/src/cli/specs/bot.ts
++++ b/src/cli/specs/bot.ts
+@@ -13,24 +13,28 @@ export const BOT_COMMAND_SPECS: CommandSpec[] = [
+   {
+     path: ['bot', 'create'],
+     summary:
+-      'Propose a new bot to your owner as a card in your chat; it is created only when they accept',
++      'Create a bot from this computer (--confirm), or propose one to your owner as a card in your chat (--offer)',
+     usage:
+-      'orca bot create --offer --name <name> --purpose <one sentence> [--template <id>] [--watches <text>] [--does <text>] [--reports <text>] [--worktree <selector>]... [--json]',
++      'orca bot create --confirm --name <name> --purpose <one sentence> [--agent <agent>] [--template <id>] [--watches <text>] [--does <text>] [--reports <text>] [--worktree <selector>]... [--json]\n       orca bot create --offer --name <name> --purpose <one sentence> [--template <id>] [--watches <text>] [--does <text>] [--reports <text>] [--worktree <selector>]... [--json]',
+     allowedFlags: [
+       ...GLOBAL_FLAGS,
+       'name',
+       'offer',
++      'confirm',
+       'purpose',
++      'agent',
+       'template',
+       'watches',
+       'does',
+       'reports',
+       'worktree'
+     ],
++    booleanFlags: ['confirm'],
+     repeatableFlags: ['worktree'],
+     notes: [
+       ...BOT_NOTES,
+-      "Run it from a bot's chat when your owner asks for a new bot, or work fits no bot `orca bot list` shows. Nothing is created until they press Create bot (or Edit it first); a Not now comes back as a message.",
++      '--confirm creates it at once from this computer’s shell, with no card; --agent picks its agent (claude by default); --name is required, and --purpose is required unless --template fills it in.',
++      "Run --offer from a bot's chat when your owner asks for a new bot, or work fits no bot `orca bot list` shows. Nothing is created until they press Create bot (or Edit it first); a Not now comes back as a message. --offer and --confirm are mutually exclusive.",
+       '--purpose becomes the first line of its SOUL.md, written before its first turn; it starts by reading and reporting only. --template takes a built-in template id (pr-review, release, support…; a wrong id lists them all) and fills --name, --purpose, --watches, --does and --reports when you leave them out.',
+       "--worktree takes id:<id> or name:<workspace name>, as `orca worktree ps` shows them; the new bot's first turn takes each over. Repeat it for several."
+     ]
+diff --git a/src/main/runtime/rpc/methods/bots-create.ts b/src/main/runtime/rpc/methods/bots-create.ts
+index d2cacb81105..2948f0c56d8 100644
+--- a/src/main/runtime/rpc/methods/bots-create.ts
++++ b/src/main/runtime/rpc/methods/bots-create.ts
+@@ -1,6 +1,7 @@
+ // `bots.create`: the owner's New bot, in Orca (desktop or phone). A bot only proposes one
+ // (`bots.createOffer`); creating from its card records the new bot against that card.
+-import { BotCreate } from '../../../../shared/rpc-contract/bots-params'
++import type { Bot } from '../../../../shared/bot-types'
++import { type BotCreateParams, BotCreate } from '../../../../shared/rpc-contract/bots-params'
+ import { botFirstKickoff } from '../../../../shared/bots/bot-import'
+ import { botMadeForWorkspacesKickoff } from '../../../../shared/bots/bot-made-for-workspaces'
+ import { runtimeBotChats } from '../../../bots/bot-chat-session'
+@@ -8,7 +9,28 @@ import { ownerOnly } from './bots-caller-gates'
+ import { createBotFromShare } from '../../../bots/sharing/bot-share-create'
+ import { botTemplateCreation, createBotFromTemplate } from '../../../bots/bot-template-create'
+ import { botShareCreateDeps } from './bots-share-create-deps'
+-import { defineMethod, InvalidArgumentError } from '../core'
++import { defineMethod, InvalidArgumentError, type RpcContext } from '../core'
++
++/** Makes the bot an owner asked for, then lets it speak first; `null` skips that turn (a hand-over). */
++async function createOwnerBot(
++  runtime: RpcContext['runtime'],
++  params: BotCreateParams,
++  firstTurn: (bot: Bot) => string | null
++): Promise<Bot> {
++  const { fromTemplate, ...rest } = params
++  const bot = fromTemplate
++    ? await createBotFromTemplate(botShareCreateDeps(runtime), { ...rest, fromTemplate })
++    : await runtime.bots.create(rest)
++  const message = firstTurn(bot)
++  if (message !== null) {
++    // The bot speaks first: its first-run rules turn this into a greeting. Made for workspaces, it then
++    // offers to take them over. A failed greeting leaves the bot made, so it only warns.
++    runtimeBotChats(runtime)
++      .sendToChat(bot.id, message, 'bot-created')
++      .catch((error: unknown) => console.warn('[bots] first-run kickoff failed:', error))
++  }
++  return bot
++}
+ 
+ export const BOT_CREATE_METHOD = defineMethod({
+   name: 'bots.create',
+@@ -50,10 +72,15 @@ export const BOT_CREATE_METHOD = defineMethod({
+         return { bot: made.bot }
+       }
+       bot = made.bot!
+-    } else if (fromTemplate) {
+-      bot = await createBotFromTemplate(botShareCreateDeps(runtime), { ...params, fromTemplate })
+     } else {
+-      bot = await runtime.bots.create(params)
++      // Made in Hand to bot: its first turn is the hand-over, once the workspace is under its home.
++      const made = await createOwnerBot(
++        runtime,
++        fromTemplate ? { ...params, fromTemplate } : params,
++        (bot) =>
++          takingOver ? null : handOff ? botMadeForWorkspacesKickoff(handOff) : botFirstKickoff(bot)
++      )
++      return { bot: made }
+     }
+     // Made in Hand to bot: its first turn is the hand-over, once the workspace is under its home.
+     if (takingOver) {
+@@ -71,3 +98,33 @@ export const BOT_CREATE_METHOD = defineMethod({
+     return { bot }
+   }
+ })
++
++// `bots.createOwner`: `orca bot create --confirm` from the owner's own shell. That shell's runtime
++// socket is local-cli too, which `bots.create` refuses, so the owner gets this method instead.
++export const BOT_CREATE_OWNER_METHOD = defineMethod({
++  name: 'bots.createOwner',
++  permission: 'host-admin',
++  params: BotCreate,
++  handler: async (input, context) => {
++    const { runtime } = context
++    runtime.bots.assertEnabled()
++    // A bot driving a paired host's CLI is still an agent; only the owner's own shell may create one.
++    if (context.caller?.kind === 'paired-device' && context.caller.agent === true) {
++      throw new InvalidArgumentError(
++        'A bot can’t create a bot. Propose one with `orca bot create --offer`; your owner creates it from the card.'
++      )
++    }
++    const { handOff } = input
++    const {
++      fromOffer: _fromOffer,
++      fromShare: _fromShare,
++      takingOver: _takingOver,
++      ...params
++    } = input
++    return {
++      bot: await createOwnerBot(runtime, params, (bot) =>
++        handOff ? botMadeForWorkspacesKickoff(handOff) : botFirstKickoff(bot)
++      )
++    }
++  }
++})
+diff --git a/src/main/runtime/rpc/methods/bots.ts b/src/main/runtime/rpc/methods/bots.ts
+index a1a696561c9..a204011f32d 100644
+--- a/src/main/runtime/rpc/methods/bots.ts
++++ b/src/main/runtime/rpc/methods/bots.ts
+@@ -25,7 +25,7 @@ import { openEmptyBotChat, runtimeBotChatTreeHost } from '../../../bots/bot-chat
+ import { forgetDeletedBotTools } from './bots-tools'
+ import { composioBotsOf } from './bots-composio'
+ import { ownerOnly } from './bots-caller-gates'
+-import { BOT_CREATE_METHOD } from './bots-create'
++import { BOT_CREATE_METHOD, BOT_CREATE_OWNER_METHOD } from './bots-create'
+ import { BOT_AGENT_CHOICES_METHOD } from './bots-agent-choices'
+ import { BOT_CHATS_METHODS, botChatsSummary, readBotChats } from './bots-chats'
+ import { BOT_CHAT_TREE_METHODS } from './bots-chat-tree'
+@@ -182,6 +182,7 @@ export const BOT_METHODS = [
+     }
+   }),
+   BOT_CREATE_METHOD,
++  BOT_CREATE_OWNER_METHOD,
+   BOT_AGENT_CHOICES_METHOD,
+   ...BOT_CHATS_METHODS,
+   ...BOT_CHAT_TREE_METHODS,
+diff --git a/src/shared/rpc-contract/rpc-params-catalog.generated.ts b/src/shared/rpc-contract/rpc-params-catalog.generated.ts
+index a755b2a361f..d464984b300 100644
+--- a/src/shared/rpc-contract/rpc-params-catalog.generated.ts
++++ b/src/shared/rpc-contract/rpc-params-catalog.generated.ts
+@@ -1333,6 +1333,7 @@ export const RPC_PARAMS_BY_METHOD = {
+   'bots.connectors': BotConnectors,
+   'bots.create': BotCreate,
+   'bots.createOffer': BotCreateOfferRequest,
++  'bots.createOwner': BotCreate,
+   'bots.delete': BotDelete,
+   'bots.github.setDefaultBot': BotGitHubDefaultBot,
+   'bots.github.state': null,
+-- 
+2.34.1
+

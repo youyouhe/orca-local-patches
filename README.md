@@ -22,6 +22,7 @@ git am /path/to/patches/*.patch
 | 0005 | `host add` 帮助文本 | 配套 0002 |
 | 0006 | 恢复 `host test`(连接宿主/触发 orcad 部署) | 上游删除了该命令 |
 | 0007 | `host stop` / `host forget` CLI(含 headless 可用的 `managedServer.forgetLocal`) | 与上游 PR #51081 是同一改动。Stop…/Forget… 只有 UI;`managedServer.*` 在 headless serve 不发布 actions |
+| 0009 | `orca bot create --confirm`:新增 owner-CLI RPC `bots.createOwner`(host-admin,默认拒绝时 CLI 也能直建) | 本地定制;上游 issue #51556 / PR #50058 / Draft #51558 用“默认拒绝 + 显式 opt-in”方案,合并后本条可删 |
 
 ## 0007 的来历
 
