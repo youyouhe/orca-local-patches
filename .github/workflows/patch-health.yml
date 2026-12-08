@@ -1,0 +1,75 @@
+name: patch health
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: patch-health
+  cancel-in-progress: true
+
+jobs:
+  patch-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Check patches against upstream
+        id: health
+        shell: bash
+        run: |
+          set +e
+          scripts/patch-health.sh \
+            --upstream-ref main \
+            --workdir "$RUNNER_TEMP/orca-ph" \
+            --out "$RUNNER_TEMP/patch-health.md"
+          status=$?
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+            echo "::error::patch-health.sh failed with exit code $status"
+            exit "$status"
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: patch-health-report
+          path: ${{ runner.temp }}/patch-health.md
+          if-no-files-found: error
+
+      - name: Open or update conflict issue
+        if: steps.health.outputs.status == '2'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT: ${{ runner.temp }}/patch-health.md
+        run: |
+          set -euo pipefail
+          count=$(awk -F'|' '/^\| `0/ {gsub(/^ +| +$/, "", $3); if ($3 == "conflict") c++} END {print c+0}' "$REPORT")
+          title="patch health: ${count} conflicts"
+
+          existing=$(gh issue list --state open --limit 200 --json number,title |
+            jq -r --arg t "$title" '.[] | select(.title == $t) | .number' |
+            sed -n '1p')
+
+          if [ -n "$existing" ]; then
+            {
+              echo "The latest scheduled check still finds the same patch conflicts."
+              echo
+              echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+              echo
+              cat "$REPORT"
+            } > "$RUNNER_TEMP/patch-health-comment.md"
+            gh issue comment "$existing" --body-file "$RUNNER_TEMP/patch-health-comment.md"
+          else
+            gh issue create --title "$title" --body-file "$REPORT"
+          fi
