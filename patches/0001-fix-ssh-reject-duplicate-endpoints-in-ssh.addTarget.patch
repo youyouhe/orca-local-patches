@@ -1,0 +1,178 @@
+From 60142f2c480ea1ef9106c27a7c4115fdb196e279 Mon Sep 17 00:00:00 2001
+From: youyouhe <6175872+youyouhe@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:09:04 +0800
+Subject: [PATCH] fix(ssh): reject duplicate endpoints in ssh.addTarget
+
+The add dialog de-duplicates by connection endpoint (host+port+username)
+in the renderer, so a CLI registration still slipped past it and split one
+machine into two targets. Enforce the same rule at the RPC boundary.
+
+Fork guard: upstream keys duplicates on the alias/label, but railans hosts
+register an explicit user, so the alias check let the same machine back in
+under a renamed label. A blank username on either side matches any user.
+---
+ .../ssh/ssh-add-target-duplicate.test.ts      | 118 ++++++++++++++++++
+ src/main/runtime/rpc/methods/ssh/ssh.ts       |  15 ++-
+ 2 files changed, 132 insertions(+), 1 deletion(-)
+ create mode 100644 src/main/runtime/rpc/methods/ssh/ssh-add-target-duplicate.test.ts
+
+diff --git a/src/main/runtime/rpc/methods/ssh/ssh-add-target-duplicate.test.ts b/src/main/runtime/rpc/methods/ssh/ssh-add-target-duplicate.test.ts
+new file mode 100644
+index 00000000000..33c96046f7f
+--- /dev/null
++++ b/src/main/runtime/rpc/methods/ssh/ssh-add-target-duplicate.test.ts
+@@ -0,0 +1,118 @@
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++import { RpcDispatcher } from '../../dispatcher'
++import type { RpcRequest } from '../../core'
++import { OrcaRuntimeService } from '../../../orca-runtime'
++import { SSH_METHODS } from './ssh'
++
++// The dialog refuses duplicates in the renderer; this guards the same endpoint triple for CLI adds.
++const mocks = vi.hoisted(() => ({
++  getRegisteredSshState: vi.fn(),
++  listRegisteredSshTargets: vi.fn(),
++  add: vi.fn()
++}))
++
++vi.mock('../../../../ssh/targets/ssh-target-registry', () => ({
++  connectRegisteredSshTarget: vi.fn(),
++  getRegisteredSshState: mocks.getRegisteredSshState,
++  getRegisteredSshTargetMutations: () => ({
++    add: mocks.add,
++    update: vi.fn(),
++    remove: vi.fn()
++  }),
++  getSshConnectionManager: vi.fn(),
++  listRegisteredRemovedSshTargetLabels: vi.fn(() => ({})),
++  listRegisteredSshTargets: mocks.listRegisteredSshTargets
++}))
++
++vi.mock('../../../../ssh/filesystem/ssh-remote-directory-browse', () => ({
++  browseSshDirectory: vi.fn()
++}))
++
++const runtime = new OrcaRuntimeService()
++
++function addTarget(target: {
++  label: string
++  host: string
++  port: number
++  username: string
++}): Promise<unknown> {
++  const dispatcher = new RpcDispatcher({ runtime, methods: SSH_METHODS })
++  const request: RpcRequest = {
++    id: 'req-1',
++    authToken: 'tok',
++    method: 'ssh.addTarget',
++    params: { target }
++  }
++  return dispatcher.dispatch(request)
++}
++
++const storedTarget = {
++  id: 'ssh-1',
++  label: 'Dev box',
++  configHost: '127.0.0.1',
++  host: '127.0.0.1',
++  port: 22133,
++  username: 'dev',
++  source: 'manual'
++}
++
++describe('ssh.addTarget duplicate endpoint guard', () => {
++  beforeEach(() => {
++    vi.clearAllMocks()
++    mocks.getRegisteredSshState.mockReturnValue({ status: 'connected' })
++    mocks.add.mockReturnValue({
++      target: { ...storedTarget, id: 'ssh-2', label: 'New box' },
++      repoReadoptions: []
++    })
++  })
++
++  it('refuses a renamed duplicate with the add dialog message', async () => {
++    mocks.listRegisteredSshTargets.mockReturnValue([storedTarget])
++
++    const response = await addTarget({
++      label: 'Renamed',
++      host: '127.0.0.1',
++      port: 22133,
++      username: 'dev'
++    })
++
++    expect(response).toMatchObject({
++      ok: false,
++      error: {
++        code: 'invalid_argument',
++        message: 'That SSH host is already in Orca.'
++      }
++    })
++    expect(mocks.add).not.toHaveBeenCalled()
++  })
++
++  it('matches case-insensitively and lets a blank username match any user', async () => {
++    mocks.listRegisteredSshTargets.mockReturnValue([
++      { ...storedTarget, host: 'dev.internal', configHost: 'dev.internal', port: 22 }
++    ])
++
++    const response = await addTarget({
++      label: 'Again',
++      host: 'DEV.internal',
++      port: 22,
++      username: ''
++    })
++
++    expect(response).toMatchObject({ ok: false, error: { code: 'invalid_argument' } })
++    expect(mocks.add).not.toHaveBeenCalled()
++  })
++
++  it('still adds the same host on another port', async () => {
++    mocks.listRegisteredSshTargets.mockReturnValue([storedTarget])
++
++    const response = await addTarget({
++      label: 'Second box',
++      host: '127.0.0.1',
++      port: 22134,
++      username: 'dev'
++    })
++
++    expect(response).toMatchObject({ ok: true })
++    expect(mocks.add).toHaveBeenCalledTimes(1)
++  })
++})
+diff --git a/src/main/runtime/rpc/methods/ssh/ssh.ts b/src/main/runtime/rpc/methods/ssh/ssh.ts
+index 80844b0b7b6..f19cb7c5157 100644
+--- a/src/main/runtime/rpc/methods/ssh/ssh.ts
++++ b/src/main/runtime/rpc/methods/ssh/ssh.ts
+@@ -9,7 +9,8 @@ import {
+ } from '../../../../ssh/targets/ssh-target-registry'
+ import { isManagedOrcadSshTarget } from '../../../../ssh/targets/ssh-target-runtime-ownership'
+ import { browseSshDirectory } from '../../../../ssh/filesystem/ssh-remote-directory-browse'
+-import { defineMethod } from '../../core'
++import { defineMethod, InvalidArgumentError } from '../../core'
++import { normalizeSshConfigAlias } from '../../../../../shared/remote-runtime/ssh/ssh-config-alias'
+ import {
+   getPublicSshError,
+   getPublicSshState
+@@ -148,6 +149,18 @@ export const SSH_METHODS = [
+     permission: 'workspace',
+     params: SshTargetAdd,
+     handler: (params) => {
++      const { target } = params
++      // Why: the add dialog's duplicate check (host+port+username) is renderer-only, so a CLI add could bypass it.
++      const duplicate = listRegisteredSshTargets().some(
++        (existing) =>
++          normalizeSshConfigAlias(existing.host) === normalizeSshConfigAlias(target.host) &&
++          existing.port === target.port &&
++          // A blank username matches any user, as in the dialog.
++          (!existing.username || !target.username || existing.username === target.username)
++      )
++      if (duplicate) {
++        throw new InvalidArgumentError('That SSH host is already in Orca.')
++      }
+       const result = getRegisteredSshTargetMutations().add({
+         ...withExplicitRemoteCliControl(params.target),
+         source: 'manual'
+-- 
+2.34.1
+

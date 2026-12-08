@@ -15,7 +15,7 @@ git am /path/to/patches/*.patch
 
 | # | 内容 | 上游情况 |
 |---|---|---|
-| 0001 | 主机去重改为**端点三元组**(host+port+username) | 上游 #51067(已合并,源自我们的 issue #51036)把添加对话框也改成了按端点判重,但 RPC 层仍无查重。下次对齐必然冲突,需重估去留 |
+| 0001 | `ssh.addTarget` RPC 层最小去重 guard:按 **host+port+username** 三元组拒绝重复端点,报错文案与添加对话框一致 | 上游 #51067(已合并,源自我们的 issue #51036)只在渲染器侧判重,CLI 直连 RPC 仍可绕过。本补丁只留 RPC guard(渲染器改动已删),上游 #42898 合并后可删 |
 | 0002 | `orca host add` CLI 命令 | 上游无此命令。我们的 PR #51033 已关(与 #42898 重复);#42898 合并后本条可删 |
 | 0003 | `host list` 增加 endpoint/source 列 | 上游无这两列 |
 | 0004 | web 端 robots.txt + sitemap.xml | 部署定制 |
